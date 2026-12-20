@@ -39,6 +39,7 @@ mod chunked;
 mod job;
 mod live;
 pub mod policy;
+mod preview_window;
 
 pub use job::ChunkControl;
 
@@ -122,9 +123,10 @@ type StreamFinalizeReply = Result<Option<RunOutcome>, EngineError>;
 /// Routes real-time audio frames to the active streaming worker. Shared between
 /// the [`TranscriptionManager`] (opens/closes the route) and the audio recorder's
 /// per-frame callback (feeds frames). The recorder holds an `Arc<StreamRouter>`
-/// directly, so a frame with no stream pending costs a single relaxed atomic
-/// load — no Tauri state lookup, no mutex lock.
+/// directly, so a frame with no stream pending costs two atomic
+/// loads — no Tauri state lookup, no mutex lock.
 pub struct StreamRouter {
+    preview: preview_window::PreviewWindow,
     /// The active streaming worker's route, present from `start_stream`
     /// until `finalize_live`/`cancel_stream`.
     route: Mutex<Option<Route>>,
@@ -144,6 +146,7 @@ struct Route {
 impl StreamRouter {
     fn new() -> Self {
         Self {
+            preview: Default::default(),
             route: Mutex::new(None),
             open: Arc::new(AtomicBool::new(false)),
         }
@@ -178,8 +181,9 @@ impl StreamRouter {
     }
 
     /// Forward a 16 kHz frame to the active streaming worker. Cheap no-op (a
-    /// single relaxed atomic load) when no stream is pending.
+    /// pair of atomic loads) when no stream is pending.
     pub fn feed(&self, frame: &[f32]) {
+        self.preview.feed(frame);
         if !self.open.load(Ordering::Relaxed) {
             return;
         }
@@ -797,6 +801,107 @@ impl TranscriptionManager {
         Ok(())
     }
 
+    pub fn start_preview(&self, model: &crate::managers::model::ModelInfo) -> bool {
+        let loaded = self.get_current_model().as_deref() == Some(model.id.as_str());
+        let supported = if let Some(info) = self.engine.loaded().filter(|_| loaded) {
+            !info.capabilities.supports_streaming && preview_window::supported(&info.arch)
+        } else {
+            crate::catalog::file_in_catalog(&model.filename, None)
+                .and_then(|(descriptor, _)| descriptor.caps.architecture.as_deref())
+                .is_some_and(preview_window::supported)
+        };
+        if !supported {
+            return false;
+        }
+        let id = self.next_stream_worker_id.fetch_add(1, Ordering::Relaxed);
+        let mark = self.engine.cancel_mark();
+        self.router.preview.start(id);
+        let manager = self.clone();
+        let model_id = model.id.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("offline-preview".into())
+            .spawn(move || manager.run_preview(id, mark, &model_id))
+        {
+            self.stop_preview();
+            warn!("Could not start offline preview: {err}");
+            return false;
+        }
+        true
+    }
+
+    pub fn stop_preview(&self) -> bool {
+        self.router.preview.stop()
+    }
+
+    fn run_preview(&self, id: u64, mark: CancelMark, model_id: &str) {
+        let preview = &self.router.preview;
+        let settings = get_settings(&self.app_handle);
+        let mut setup = None;
+        while preview.wait_ready(id, preview_window::PAUSE_TIMEOUT) {
+            let Ok(_run) = preview.inference.try_lock() else {
+                if !preview.wait_backoff(id, Duration::from_millis(30)) {
+                    return;
+                }
+                continue;
+            };
+            if !preview.current(id) {
+                return;
+            }
+            if self.get_current_model().as_deref() != Some(model_id) {
+                if !preview.wait_backoff(id, Duration::from_millis(50)) {
+                    return;
+                }
+                continue;
+            }
+            let Some(info) = self.engine.loaded() else {
+                if !preview.wait_backoff(id, Duration::from_millis(50)) {
+                    return;
+                }
+                continue;
+            };
+            if info.capabilities.supports_streaming || !preview_window::supported(&info.arch) {
+                return;
+            }
+            let Some(audio) = preview.take_snapshot(id) else {
+                continue;
+            };
+            let setup = setup.get_or_insert_with(|| {
+                let plan = self.language_plan(&settings, model_id, &info);
+                self.setup_for(&info, &settings, &plan, &audio)
+            });
+            if !preview.current(id) {
+                return;
+            }
+            let result = match self.run_batch(mark, audio, &setup.run_options, model_id) {
+                Ok(result) => result,
+                Err(err) => {
+                    debug!("Stopping offline preview: {err}");
+                    return;
+                }
+            };
+            let text = if setup.custom_words_prompted() || settings.custom_words.is_empty() {
+                result.text
+            } else {
+                apply_custom_words(
+                    &result.text,
+                    &settings.custom_words,
+                    settings.word_correction_threshold,
+                )
+            };
+            let language = setup.output_language(&settings, None);
+            let script = PreviewScript::new(settings.chinese_script, &language);
+            let (_, tentative) = script.convert("", &text);
+            if !tentative.trim().is_empty() {
+                preview.publish(id, || emit_stream_text(&self.app_handle, "", &tentative));
+            }
+            drop(_run);
+            if preview.has_step_backlog(id) && !preview.wait_backoff(id, Duration::from_millis(60))
+            {
+                return;
+            }
+        }
+    }
+
     /// Whether a live streaming run is currently in flight.
     pub fn is_streaming(&self) -> bool {
         self.stream_active.load(Ordering::Acquire)
@@ -952,6 +1057,7 @@ impl TranscriptionManager {
     /// Abandon any live decode without producing text (e.g. on cancel). A
     /// chunk already decoding finishes; audio queued behind it is dropped.
     pub fn cancel_stream(&self) {
+        self.stop_preview();
         if let Some(route) = self.router.take() {
             route.cancelled.store(true, Ordering::Release);
             let _ = route.tx.send(StreamCmd::Cancel);

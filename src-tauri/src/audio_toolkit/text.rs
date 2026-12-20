@@ -153,13 +153,175 @@ pub fn apply_custom_words(text: &str, custom_words: &[String], threshold: f64) -
         return text.to_string();
     }
 
-    // Pre-compute normalized comparison keys to avoid repeated allocations.
-    let custom_word_match_keys: Vec<CustomWordMatchKey> = custom_words
+    // The shipped list classifies terms. Only the user's words supply replacements.
+    static CODING: Lazy<std::collections::HashSet<&str>> = Lazy::new(|| {
+        include_str!("../../../coding-words/extended.txt")
+            .lines()
+            .collect()
+    });
+    // Preserve Handy's existing phonetic correction outside coding dictionaries.
+    if !custom_words
+        .iter()
+        .any(|w| w != "Handy" && CODING.contains(w.as_str()))
+    {
+        return apply_fuzzy_words(text, custom_words, threshold);
+    }
+    let mut exact = std::collections::HashMap::new();
+    let mut other = Vec::new();
+    for word in custom_words {
+        if CODING.contains(word.as_str()) {
+            exact.entry(build_match_key(word)).or_insert(word.as_str());
+        } else {
+            other.push(word.clone());
+        }
+    }
+
+    // Keep paths, flags, identifiers and URLs in one opaque token. Han characters
+    // delimit speech even when the recognizer omits spaces around English.
+    static TOKEN: Lazy<Regex> =
+        Lazy::new(|| Regex::new(r#"[^\s\p{Han}，。！？、；：“”「」（）,!?;()\"]+"#).unwrap());
+    static COMMAND: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?x)
+            [`|$] | (?:^|\s)--?[a-zA-Z] |
+            (?:^|[\s\p{Han}：；])(?:
+                git\s+(?:add|commit|status|push|pull|checkout|switch|clone|diff|log|fetch|reset|rebase|merge|restore|branch|config|remote|show)\b |
+                node\s+\S+\.\w+ |
+                (?:npm|pnpm|yarn|bun|npx|cargo|docker|kubectl|ssh|curl|pip|cd|python3?|sudo|echo|brew|rustup|adb|ls|cat|mkdir|rm|mv|cp|chmod|export)\s+[-a-zA-Z./] |
+                go\s+(?:run|build|test|get|install|mod)\b
+            )").expect("valid command pattern")
+    });
+    let other_keys = fuzzy_keys(&other);
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if COMMAND.is_match(line) || line.contains("命令") {
+            out.push_str(line);
+            continue;
+        }
+        let mixed = line.chars().any(|c| ('一'..='龥').contains(&c));
+        let tokens: Vec<_> = TOKEN.find_iter(line).collect();
+        let mut cursor = 0;
+        let mut i = 0;
+        while i < tokens.len() {
+            let start = tokens[i].start();
+            let mut key = String::new();
+            let mut best = None;
+            for j in i..tokens.len().min(i + 6) {
+                let token = tokens[j];
+                if j > i
+                    && !line[tokens[j - 1].end()..token.start()]
+                        .chars()
+                        .all(|c| c == ' ')
+                {
+                    break;
+                }
+                let raw = token.as_str();
+                let part = raw.strip_suffix('.').unwrap_or(raw);
+                if part.is_empty()
+                    || !part.is_ascii()
+                    || matches!(
+                        part.to_ascii_lowercase().as_str(),
+                        "no" | "not" | "never" | "dont" | "cannot"
+                    )
+                {
+                    break;
+                }
+                if raw.eq_ignore_ascii_case("dot")
+                    && j == i + 1
+                    && matches!(key.as_str(), "node" | "next" | "vue")
+                {
+                    continue;
+                }
+                key.push_str(&build_match_key(part));
+                let end = token.start() + part.len();
+                if let Some(&word) = exact.get(&key) {
+                    let source = &line[start..end];
+                    // Punctuation is significant in code. Only accept the canonical
+                    // spelling or a sequence of plain spoken letters and words.
+                    if (source.eq_ignore_ascii_case(word)
+                        || source
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b' '))
+                        && safe_coding_term(word, source, mixed)
+                    {
+                        best = Some((j, end, word));
+                    }
+                }
+                if part != raw || key.len() > 50 {
+                    break;
+                }
+            }
+            if let Some((last, end, word)) = best {
+                out.push_str(&line[cursor..start]);
+                out.push_str(word);
+                cursor = end;
+                i = last + 1;
+            } else {
+                let token = tokens[i];
+                let raw = token.as_str();
+                if !other.is_empty()
+                    && raw.bytes().all(|b| b.is_ascii_alphabetic())
+                    && !exact.contains_key(&raw.to_ascii_lowercase())
+                    && !matches!(
+                        raw.to_ascii_lowercase().as_str(),
+                        "no" | "not" | "never" | "dont" | "cannot"
+                    )
+                {
+                    out.push_str(&line[cursor..start]);
+                    if let Some((replacement, _)) =
+                        find_best_match(&raw.to_ascii_lowercase(), &other, &other_keys, threshold)
+                    {
+                        out.push_str(&preserve_case_pattern(raw, replacement));
+                    } else {
+                        out.push_str(raw);
+                    }
+                    cursor = token.end();
+                }
+                i += 1;
+            }
+        }
+        out.push_str(&line[cursor..]);
+    }
+    out
+}
+
+fn safe_coding_term(word: &str, source: &str, mixed: bool) -> bool {
+    // Common English words and phrases need stronger evidence than casing.
+    if !mixed
+        && ((word.starts_with("use") && source.contains(' '))
+            || (word.len() <= 4
+                && source.split_whitespace().any(|s| s.len() > 1)
+                && source.contains(' ')))
+    {
+        return false;
+    }
+    match word {
+        "React" | "Rust" | "Swift" | "Cursor" | "Expo" | "Gemini" | "Electron" | "Copilot"
+        | "Redux" | "Hermes" => mixed,
+        "RAG" | "Assembly" | "Metro" | "Bun" | "Yarn" | "Handy" | "Git" | "Windows" | "Whisper"
+        | "App Store" | "Google Play" | "Hugging Face" | "Fast Refresh" | "Spring Boot"
+        | "Gesture Handler" => false,
+        "React Native" | "Claude Code" | "Android" | "Docker" | "Python" | "Codex" | "Kotlin"
+        | "Gradle" | "Anthropic" | "Figma" | "Redis" | "Tauri" | "Vite" | "Zustand"
+        | "Supabase" | "Firebase" | "npm" | "pnpm" | "Xcode" | "Prettier" | "Vitest"
+        | "Playwright" | "iOS" | "macOS" => true,
+        _ => {
+            word.bytes().filter(u8::is_ascii_uppercase).count() >= 2
+                || word.contains('.')
+                || (word.starts_with("use") && mixed)
+        }
+    }
+}
+
+fn fuzzy_keys(custom_words: &[String]) -> Vec<CustomWordMatchKey> {
+    custom_words
         .iter()
         .enumerate()
         .flat_map(|(index, word)| build_custom_word_match_keys(word, index))
-        .collect();
+        .collect()
+}
 
+fn apply_fuzzy_words(text: &str, custom_words: &[String], threshold: f64) -> String {
+    let custom_word_match_keys = fuzzy_keys(custom_words);
     let words: Vec<&str> = text.split_whitespace().collect();
     let mut result = Vec::new();
     let mut i = 0;
@@ -494,6 +656,62 @@ mod tests {
         let language = OutputLanguageEvidence::UserSelected(language.to_string());
         let filtered = remove_filler_words(text, &language, custom_filler_words, true);
         normalize_transcription_output(&filtered)
+    }
+
+    #[test]
+    fn coding_vocabularies_preserve_boundaries_and_casing() {
+        for list in [
+            include_str!("../../../coding-words/core.txt"),
+            include_str!("../../../coding-words/extended.txt"),
+        ] {
+            let words = list.lines().map(String::from).collect::<Vec<_>>();
+            for (input, expected) in [
+                ("请用node dot js和next dot js", "请用Node.js和Next.js"),
+                (
+                    "请用git hub和type script，调用open ai的chat g p t。",
+                    "请用GitHub和TypeScript，调用OpenAI的ChatGPT。",
+                ),
+                (
+                    "在react native里用use state和useeffect，调A P I。",
+                    "在React Native里用useState和useEffect，调API。",
+                ),
+                (
+                    "  node js 和next js\n用VS CODE写java script!",
+                    "  Node.js 和Next.js\n用VS Code写JavaScript!",
+                ),
+                (
+                    "不要把json改成yaml，不是http。",
+                    "不要把JSON改成YAML，不是HTTP。",
+                ),
+            ] {
+                assert_eq!(apply_custom_words(input, &words, 0.18), expected);
+                assert_eq!(apply_custom_words(expected, &words, 0.18), expected);
+            }
+            for input in [
+                "I do not react to rust. Move the cursor and use state as a guide.",
+                "no not never don't cannot can’t 不要 不用 没有，别删。",
+                "访问https://github.com/openai 或 /tmp/github 和 C:\\src\\typescript，foo_api --json",
+                "git commit -m github\nnpm install typescript\ncargo run -- github\n`open ai`",
+                "github.com mygithub github_test github.ts foo@github.org open, ai git\nhub",
+            ] { assert_eq!(apply_custom_words(input, &words, 0.5), input); }
+        }
+    }
+
+    #[test]
+    fn coding_matches_only_enabled_words() {
+        let mixed = ["GitHub".into(), "note".into(), "now".into()];
+        assert_eq!(
+            apply_custom_words("no not never 不要git hub", &mixed, 0.5),
+            "no not never 不要GitHub"
+        );
+        assert_eq!(
+            apply_custom_words("用git hub和open ai", &["GitHub".into()], 0.18),
+            "用GitHub和open ai"
+        );
+        assert_eq!(
+            apply_custom_words("helo GitHub", &["GitHub".into(), "hello".into()], 0.5),
+            "hello GitHub"
+        );
     }
 
     #[test]
